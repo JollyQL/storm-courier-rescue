@@ -1,0 +1,620 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Storm Courier — Skyport Rescue</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b2229;overflow:hidden;font-family:"Segoe UI",system-ui,Arial,sans-serif}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:radial-gradient(120% 100% at 50% 0%,#16404c 0%,#0b2229 70%)}
+  canvas{width:min(100vw,177.78vh);height:min(56.25vw,100vh);display:block;box-shadow:0 18px 60px rgba(0,0,0,.55);border-radius:6px}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+"use strict";
+// Storm Courier — Skyport Rescue.
+// Pilot a rescue seaplane over a flooded coastal city in a storm: swoop low to
+// pick up stranded survivors from rooftops and boats (capacity 3), then deliver
+// them to the lit skyport pad before the storm timer runs out.
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+const params = new URLSearchParams(location.search);
+const SHOT = params.get('shot') || '';
+
+// ---------- deterministic world ----------
+function mulberry(seed){ let a = seed >>> 0; return () => { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+const rng = mulberry(20261220);
+const WORLD = 2600; // half-extent of the flooded city
+const buildings = [];
+for (let gx = -10; gx <= 10; gx++) for (let gz = -10; gz <= 10; gz++) {
+  if (Math.abs(gx) < 2 && Math.abs(gz) < 2) continue;              // keep the skyport clearing open
+  if (rng() < 0.16) continue;                                       // flooded streets / canals
+  const x = gx * 240 + (rng() - .5) * 70, z = gz * 240 + (rng() - .5) * 70;
+  const w = 90 + rng() * 80, d = 90 + rng() * 80;
+  const h = 80 + Math.pow(rng(), 1.6) * 380 * (1 - Math.hypot(gx, gz) / 16);
+  buildings.push({ x, z, w, d, h, tone: rng(), seed: (rng() * 1e9) | 0 });
+}
+const boats = [];
+for (let i = 0; i < 26; i++) boats.push({ x: (rng() - .5) * 2 * WORLD, z: (rng() - .5) * 2 * WORLD, a: rng() * Math.PI * 2, s: .7 + rng() * .8 });
+const SKYPORT = { x: 0, z: 0, r: 210, deck: 46 };
+
+// survivors stand on rooftops / boats; regenerate a batch each wave
+let survivors = [];
+function spawnSurvivors(n) {
+  survivors = [];
+  const used = new Set();
+  while (survivors.length < n) {
+    const b = buildings[(rng() * buildings.length) | 0];
+    if (used.has(b) || Math.hypot(b.x, b.z) < 520) continue;
+    used.add(b);
+    survivors.push({ x: b.x, z: b.z, alt: b.h + 6, got: false, bob: rng() * 6.28 });
+  }
+}
+
+// ---------- game state ----------
+const G = {};
+function reset(wave) {
+  G.state = 'play'; G.wave = wave || 1;
+  G.x = -1500; G.z = -1500; G.alt = 300; G.heading = Math.atan2(1500, 1500); // toward the city centre
+  G.speed = 150; G.pitch = 0; G.bank = 0; G.vy = 0;
+  G.hull = 100; G.timeLeft = 150; G.score = 0; G.rescued = 0; G.aboard = 0;
+  G.goal = 6 + (G.wave - 1) * 3; G.t = 0; G.msg = ''; G.msgT = 0; G.flash = 0; G.shake = 0;
+  G.wind = 0; G.storm = .35 + (G.wave - 1) * .18;
+  spawnSurvivors(G.goal + 4);
+}
+reset(1);
+G.state = 'title';
+
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.key.toLowerCase()] = true;
+  if (['arrowup','arrowdown','arrowleft','arrowright',' '].includes(e.key.toLowerCase())) e.preventDefault();
+  if (e.key === 'Enter' || e.key === ' ') {
+    if (G.state === 'title') { reset(1); }
+    else if (G.state === 'win') { reset(G.wave + 1); }
+    else if (G.state === 'lose') { reset(1); }
+  }
+  if (e.key.toLowerCase() === 'p' && (G.state === 'play' || G.state === 'pause')) G.state = G.state === 'play' ? 'pause' : 'play';
+  if (e.key.toLowerCase() === 'm') muted = !muted;
+});
+addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+let mouseX = null;
+cv.addEventListener('pointermove', e => { const r = cv.getBoundingClientRect(); mouseX = (e.clientX - r.left) / r.width; });
+cv.addEventListener('pointerdown', () => { if (G.state !== 'play' && G.state !== 'pause') dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' })); });
+
+// ---------- tiny synth ----------
+let AC = null, muted = false;
+function beep(f, d, type, g) {
+  if (muted) return;
+  try {
+    AC = AC || new (window.AudioContext || window.webkitAudioContext)();
+    const o = AC.createOscillator(), gn = AC.createGain();
+    o.type = type || 'sine'; o.frequency.value = f;
+    gn.gain.setValueAtTime(g || .06, AC.currentTime);
+    gn.gain.exponentialRampToValueAtTime(.0001, AC.currentTime + (d || .15));
+    o.connect(gn).connect(AC.destination); o.start(); o.stop(AC.currentTime + (d || .15));
+  } catch (e) { /* audio is optional */ }
+}
+const sfx = {
+  pickup(){ beep(880, .12, 'sine', .07); setTimeout(() => beep(1318, .16, 'sine', .07), 90); },
+  deliver(){ [659, 880, 1174].forEach((f, i) => setTimeout(() => beep(f, .18, 'triangle', .08), i * 110)); },
+  hit(){ beep(90, .25, 'sawtooth', .1); },
+  thunder(){ beep(55, .7, 'triangle', .12); },
+  warn(){ beep(440, .1, 'square', .04); }
+};
+
+// ---------- simulation ----------
+function nearestTarget() {
+  if (G.aboard >= 3) return { x: SKYPORT.x, z: SKYPORT.z, alt: SKYPORT.deck, port: true };
+  let best = null, bd = 1e18;
+  for (const s of survivors) if (!s.got) { const d = Math.hypot(s.x - G.x, s.z - G.z); if (d < bd) { bd = d; best = s; } }
+  return best || { x: SKYPORT.x, z: SKYPORT.z, alt: SKYPORT.deck, port: true };
+}
+function say(m) { G.msg = m; G.msgT = 3.2; }
+
+function step(dt) {
+  G.t += dt;
+  if (G.msgT > 0) G.msgT -= dt;
+  if (G.flash > 0) G.flash -= dt * 2.2;
+  if (G.shake > 0) G.shake = Math.max(0, G.shake - dt * 2.4);
+  if (rng() < dt * .05 * (1 + G.storm)) { G.flash = .8; sfx.thunder(); }   // lightning
+  if (G.state !== 'play') return;
+
+  // controls: arrows / A,D turn, arrows / W,S pitch is throttle on W,S; mouse nudges turn
+  const turn = (keys['arrowleft'] || keys['a'] ? -1 : 0) + (keys['arrowright'] || keys['d'] ? 1 : 0)
+             + (mouseX !== null && !SHOT ? (mouseX - .5) * 1.1 : 0);
+  const pitchIn = (keys['arrowup'] ? 1 : 0) + (keys['arrowdown'] ? -1 : 0);
+  if (keys['w']) G.speed = Math.min(280, G.speed + 90 * dt);
+  if (keys['s']) G.speed = Math.max(70, G.speed - 110 * dt);
+  if (keys['shift']) G.speed = Math.min(330, G.speed + 160 * dt);
+  G.bank += ((Math.max(-1, Math.min(1, turn)) * .85) - G.bank) * Math.min(1, dt * 5);
+  G.heading += turn * dt * .95 * (150 / Math.max(90, G.speed));
+  G.pitch += ((pitchIn * .5) - G.pitch) * Math.min(1, dt * 4);
+
+  // storm wind gusts shove the plane sideways
+  G.wind = Math.sin(G.t * .35) * 26 * G.storm + Math.sin(G.t * 1.7) * 9 * G.storm;
+  const vx = Math.sin(G.heading) * G.speed + Math.cos(G.heading) * G.wind;
+  const vz = Math.cos(G.heading) * G.speed - Math.sin(G.heading) * G.wind;
+  G.x += vx * dt; G.z += vz * dt;
+  G.vy = G.pitch * G.speed * .62 - (G.speed < 95 ? (95 - G.speed) * .55 : 0);   // stall sink
+  G.alt += G.vy * dt;
+  if (Math.abs(G.x) > WORLD + 500 || Math.abs(G.z) > WORLD + 500) {           // soft turn-back
+    G.heading = Math.atan2(-G.x, -G.z); say('⚠ TURN BACK — storm wall ahead');
+  }
+  G.alt = Math.min(760, G.alt);
+
+  // water / rooftop / building contact
+  let floor = 14;
+  for (const b of buildings) {
+    if (Math.abs(G.x - b.x) < b.w / 2 + 16 && Math.abs(G.z - b.z) < b.d / 2 + 16) floor = Math.max(floor, b.h + 10);
+  }
+  if (Math.hypot(G.x - SKYPORT.x, G.z - SKYPORT.z) < SKYPORT.r) floor = Math.max(floor, SKYPORT.deck + 8);
+  if (G.alt < floor) {
+    const hard = floor - G.alt > 44 || G.vy < -95;
+    G.alt = floor;
+    if (hard) { G.hull -= 9; G.shake = 1; sfx.hit(); say('💥 HULL DAMAGE — climb!'); if (G.hull <= 0) return lose('Your seaplane broke up in the floodwater.'); }
+    else if (floor <= 14) { G.hull -= dt * 3; }                                // skimming the flood
+  }
+
+  // pickups: fly low and slow-ish through the beacon ring
+  for (const s of survivors) {
+    if (s.got || G.aboard >= 3) continue;
+    const d = Math.hypot(s.x - G.x, s.z - G.z);
+    if (d < 95 && Math.abs(G.alt - (s.alt + 26)) < 62) {
+      s.got = true; G.aboard++; G.score += 150; sfx.pickup();
+      say(G.aboard >= 3 ? '🛟 Cabin full (3/3) — deliver to the SKYPORT!' : `🛟 Survivor aboard (${G.aboard}/3)`);
+    }
+  }
+  // delivery at the skyport pad
+  if (G.aboard > 0 && Math.hypot(G.x - SKYPORT.x, G.z - SKYPORT.z) < SKYPORT.r && G.alt < SKYPORT.deck + 130) {
+    G.rescued += G.aboard; G.score += G.aboard * 400; G.timeLeft += G.aboard * 9;
+    say(`✅ Delivered ${G.aboard} survivor${G.aboard > 1 ? 's' : ''}! +${G.aboard * 9}s`);
+    G.aboard = 0; sfx.deliver();
+    if (G.rescued >= G.goal) { G.state = 'win'; G.score += Math.round(G.timeLeft) * 10 + Math.round(G.hull) * 5; return; }
+  }
+  G.timeLeft -= dt;
+  if (G.timeLeft <= 10.2 && G.timeLeft > 0 && ((G.timeLeft * 2) | 0) !== (((G.timeLeft + dt) * 2) | 0)) sfx.warn();
+  if (G.timeLeft <= 0) lose('The storm closed in before everyone was safe.');
+  if (G.hull <= 0) lose('Your seaplane broke up in the floodwater.');
+}
+function lose(why) { G.state = 'lose'; G.why = why; }
+
+// ---------- rendering ----------
+const FOCAL = 780;
+function project(x, y, z) {
+  const dx = x - G.x, dz = z - G.z;
+  const s = Math.sin(-G.heading), c = Math.cos(-G.heading);
+  const rx = dx * c - dz * s, rz = dx * s + dz * c;
+  if (rz < 24) return null;
+  const camAlt = G.alt + 86;
+  return { x: W / 2 + rx / rz * FOCAL, y: H * .37 + (camAlt - y) / rz * FOCAL, rz, k: FOCAL / rz };
+}
+function poly(pts, fill) {
+  ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
+}
+
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H * .62);
+  g.addColorStop(0, '#274b57'); g.addColorStop(.55, '#4d7d88'); g.addColorStop(1, '#9db8b4');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // pale storm sun glow
+  const sg = ctx.createRadialGradient(W * .78, 96, 10, W * .78, 96, 330);
+  sg.addColorStop(0, 'rgba(255,226,170,.85)'); sg.addColorStop(.25, 'rgba(255,214,150,.35)'); sg.addColorStop(1, 'rgba(255,214,150,0)');
+  ctx.fillStyle = sg; ctx.fillRect(0, 0, W, H * .6);
+  // scudding storm clouds
+  for (let i = 0; i < 22; i++) {
+    const cx = ((i * 317 + G.t * (14 + i % 5 * 6)) % (W + 420)) - 210;
+    const cy = 18 + (i * 53) % 150, r = 70 + (i * 37) % 110;
+    const cg = ctx.createRadialGradient(cx, cy, 6, cx, cy, r);
+    const dark = i % 3 === 0;
+    cg.addColorStop(0, dark ? 'rgba(38,58,66,.88)' : 'rgba(96,124,130,.75)');
+    cg.addColorStop(1, 'rgba(80,110,118,0)');
+    ctx.fillStyle = cg; ctx.beginPath(); ctx.ellipse(cx, cy, r * 1.7, r * .52, 0, 0, 7); ctx.fill();
+  }
+  if (G.flash > 0) { ctx.fillStyle = `rgba(230,240,255,${G.flash * .35})`; ctx.fillRect(0, 0, W, H); }
+}
+
+function drawWater() {
+  // flooded city plane: teal water with street-grid glow and wave streaks
+  const horizon = H * .37 + 86 / 4000 * FOCAL;
+  const g = ctx.createLinearGradient(0, horizon - 30, 0, H);
+  g.addColorStop(0, '#5d8b8d'); g.addColorStop(.35, '#2e6b72'); g.addColorStop(1, '#17454e');
+  ctx.fillStyle = g; ctx.fillRect(0, horizon - 30, W, H - horizon + 30);
+  ctx.lineWidth = 1;
+  for (let i = -14; i <= 14; i++) {                                    // flooded avenues
+    const a = project(i * 240, 0, G.z - 300), b = project(i * 240, 0, G.z + 4200);
+    const c = project(G.x - 300, 0, i * 240), d = project(G.x + 4200, 0, i * 240);
+    ctx.strokeStyle = 'rgba(150,220,215,.13)';
+    if (a && b) { ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke(); }
+    if (c && d) { ctx.beginPath(); ctx.moveTo(c.x, c.y); ctx.lineTo(d.x, d.y); ctx.stroke(); }
+  }
+  const wr = mulberry(77);
+  ctx.strokeStyle = 'rgba(220,245,240,.35)';
+  for (let i = 0; i < 90; i++) {                                       // whitecaps
+    const wx = G.x + (wr() - .5) * 3600, wz = G.z + wr() * 3600 - 400;
+    const p = project(wx, 2, wz); if (!p || p.y > H) continue;
+    const len = Math.min(46, 900 * p.k * .06 + 4);
+    ctx.beginPath(); ctx.moveTo(p.x - len / 2, p.y); ctx.lineTo(p.x + len / 2, p.y - len * .08); ctx.stroke();
+  }
+}
+
+function drawBuilding(b) {
+  const hw = b.w / 2, hd = b.d / 2;
+  const corners = [[-hw, -hd], [hw, -hd], [hw, hd], [-hw, hd]];
+  const top = corners.map(([cx, cz]) => project(b.x + cx, b.h, b.z + cz));
+  const bot = corners.map(([cx, cz]) => project(b.x + cx, 0, b.z + cz));
+  if (top.some(p => !p) && bot.some(p => !p)) return;
+  const tones = ['#3d5a63', '#46636b', '#37525e', '#50666a', '#425d66'];
+  const base = tones[(b.seed % tones.length + tones.length) % tones.length];
+  for (let i = 0; i < 4; i++) {
+    const j = (i + 1) % 4;
+    if (!top[i] || !top[j] || !bot[i] || !bot[j]) continue;
+    poly([bot[i], bot[j], top[j], top[i]], i % 2 ? shade(base, -14) : base);
+    // lit windows on the two nearer faces
+    if (top[i].rz < 1900) {
+      const r = mulberry(b.seed + i * 131);
+      const cols = 4, rows = Math.max(2, Math.min(9, (b.h / 42) | 0));
+      for (let cxI = 0; cxI < cols; cxI++) for (let ry = 0; ry < rows; ry++) {
+        if (r() < .45) continue;
+        const u = (cxI + .5) / cols, v = (ry + .5) / rows;
+        const px = lerp(lerp(bot[i].x, bot[j].x, u), lerp(top[i].x, top[j].x, u), v);
+        const py = lerp(lerp(bot[i].y, bot[j].y, u), lerp(top[i].y, top[j].y, u), v);
+        const s = Math.max(1.2, 260 * top[i].k * .028);
+        ctx.fillStyle = r() < .8 ? 'rgba(255,205,120,.9)' : 'rgba(190,235,255,.9)';
+        ctx.fillRect(px - s / 2, py - s / 2, s, s * 1.3);
+      }
+    }
+  }
+  if (top.every(p => p)) {
+    poly(top, shade(base, 26));                                        // rooftop
+    ctx.strokeStyle = 'rgba(255,255,255,.18)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(top[0].x, top[0].y); top.forEach(p => ctx.lineTo(p.x, p.y)); ctx.closePath(); ctx.stroke();
+    // waterline foam ring
+    if (bot.every(p => p) && bot[0].rz < 1600) {
+      ctx.strokeStyle = 'rgba(230,250,245,.4)'; ctx.beginPath();
+      ctx.moveTo(bot[0].x, bot[0].y); bot.forEach(p => ctx.lineTo(p.x, p.y)); ctx.closePath(); ctx.stroke();
+    }
+  }
+}
+function shade(hex, amt) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = Math.max(0, Math.min(255, (n >> 16) + amt)), g = Math.max(0, Math.min(255, (n >> 8 & 255) + amt)), b = Math.max(0, Math.min(255, (n & 255) + amt));
+  return `rgb(${r},${g},${b})`;
+}
+const lerp = (a, b, t) => a + (b - a) * t;
+
+function drawSkyport() {
+  const c = project(SKYPORT.x, SKYPORT.deck, SKYPORT.z); if (!c) return;
+  const pts = [];
+  for (let i = 0; i < 28; i++) {
+    const a = i / 28 * Math.PI * 2;
+    const p = project(SKYPORT.x + Math.cos(a) * SKYPORT.r, SKYPORT.deck, SKYPORT.z + Math.sin(a) * SKYPORT.r);
+    if (p) pts.push(p);
+  }
+  if (pts.length > 8) {
+    poly(pts, '#2c4a52');
+    ctx.strokeStyle = '#ffb03a'; ctx.lineWidth = Math.max(2, 900 * c.k * .012);
+    ctx.beginPath(); ctx.moveTo(pts[0].x, pts[0].y); pts.forEach(p => ctx.lineTo(p.x, p.y)); ctx.closePath(); ctx.stroke();
+  }
+  // rescue cross + ring on the deck
+  const s = 150 * c.k;
+  ctx.fillStyle = '#ff7a1a';
+  ctx.fillRect(c.x - s * .5, c.y - s * .13, s, s * .26);
+  ctx.fillRect(c.x - s * .13, c.y - s * .5, s * .26, s);
+  ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = Math.max(1.5, s * .05);
+  ctx.beginPath(); ctx.ellipse(c.x, c.y, s * .78, s * .3, 0, 0, 7); ctx.stroke();
+  // edge lights + light column + tower
+  for (let i = 0; i < 12; i++) {
+    const a = i / 12 * Math.PI * 2 + G.t * .4;
+    const p = project(SKYPORT.x + Math.cos(a) * SKYPORT.r, SKYPORT.deck + 6, SKYPORT.z + Math.sin(a) * SKYPORT.r);
+    if (!p) continue;
+    ctx.fillStyle = i % 2 ? '#7dffb0' : '#ffd23a';
+    ctx.beginPath(); ctx.arc(p.x, p.y, Math.max(2, 300 * p.k * .03), 0, 7); ctx.fill();
+  }
+  const top = project(SKYPORT.x, SKYPORT.deck + 620, SKYPORT.z);
+  if (top) {
+    const g = ctx.createLinearGradient(0, top.y, 0, c.y);
+    g.addColorStop(0, 'rgba(125,255,176,0)'); g.addColorStop(1, 'rgba(125,255,176,.42)');
+    ctx.fillStyle = g;
+    const wdt = 190 * c.k;
+    ctx.beginPath(); ctx.moveTo(c.x - wdt, c.y); ctx.lineTo(top.x - wdt * .25, top.y); ctx.lineTo(top.x + wdt * .25, top.y); ctx.lineTo(c.x + wdt, c.y); ctx.closePath(); ctx.fill();
+  }
+  label(c.x, c.y - Math.max(30, 260 * c.k), '✚ SKYPORT', '#7dffb0', Math.max(13, 520 * c.k * .05));
+}
+
+function label(x, y, text, color, size) {
+  ctx.font = `800 ${size}px "Segoe UI",system-ui,sans-serif`;
+  ctx.textAlign = 'center';
+  ctx.lineWidth = Math.max(3, size / 5); ctx.strokeStyle = 'rgba(6,30,36,.85)';
+  ctx.strokeText(text, x, y); ctx.fillStyle = color; ctx.fillText(text, x, y);
+}
+
+function drawSurvivor(s) {
+  const p = project(s.x, s.alt, s.z); if (!p) return;
+  const top = project(s.x, s.alt + 560, s.z);
+  if (top) {                                                            // orange beacon column
+    const g = ctx.createLinearGradient(0, top.y, 0, p.y);
+    g.addColorStop(0, 'rgba(255,122,26,0)'); g.addColorStop(1, 'rgba(255,122,26,.55)');
+    ctx.fillStyle = g; const wdt = Math.min(90, Math.max(7, 175 * p.k));
+    ctx.beginPath(); ctx.moveTo(p.x - wdt, p.y); ctx.lineTo(top.x - wdt * .3, top.y); ctx.lineTo(top.x + wdt * .3, top.y); ctx.lineTo(p.x + wdt, p.y); ctx.closePath(); ctx.fill();
+  }
+  const pulse = 1 + Math.sin(G.t * 4 + s.bob) * .18;
+  ctx.strokeStyle = '#ff8c2e'; ctx.lineWidth = Math.max(2, 320 * p.k * .02);
+  ctx.beginPath(); ctx.ellipse(p.x, p.y, 95 * p.k * pulse, 34 * p.k * pulse, 0, 0, 7); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,.8)';
+  ctx.beginPath(); ctx.ellipse(p.x, p.y, 62 * p.k * pulse, 22 * p.k * pulse, 0, 0, 7); ctx.stroke();
+  // waving survivor figure
+  const u = Math.max(3, 340 * p.k * .05), wave = Math.sin(G.t * 7 + s.bob) * u * .5;
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = Math.max(2, u * .32); ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(p.x, p.y); ctx.lineTo(p.x, p.y - u * 1.5);
+  ctx.moveTo(p.x, p.y - u * 1.25); ctx.lineTo(p.x - u * .8, p.y - u * 1.9 + wave);
+  ctx.moveTo(p.x, p.y - u * 1.25); ctx.lineTo(p.x + u * .8, p.y - u * 1.9 - wave);
+  ctx.stroke();
+  ctx.fillStyle = '#ffd9a0'; ctx.beginPath(); ctx.arc(p.x, p.y - u * 1.85, u * .42, 0, 7); ctx.fill();
+  ctx.fillStyle = '#ff7a1a'; ctx.beginPath(); ctx.arc(p.x, p.y - u * 1.95, u * .44, Math.PI, 7); ctx.fill();
+  const d = Math.round(Math.hypot(s.x - G.x, s.z - G.z));
+  label(p.x, p.y - u * 2.9 - 8, `🆘 ${d}m`, '#ffb03a', Math.max(12, 460 * p.k * .05));
+}
+
+function drawBoat(b) {
+  const p = project(b.x, 4, b.z); if (!p || p.rz > 2600) return;
+  const s = 260 * p.k * b.s;
+  ctx.save(); ctx.translate(p.x, p.y);
+  ctx.fillStyle = 'rgba(240,248,248,.9)';
+  ctx.beginPath(); ctx.moveTo(-s * .5, 0); ctx.lineTo(s * .5, 0); ctx.lineTo(s * .34, s * .18); ctx.lineTo(-s * .34, s * .18); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ff7a1a'; ctx.fillRect(-s * .16, -s * .22, s * .32, s * .22);
+  ctx.restore();
+}
+
+function drawPlane() {
+  const cx = W / 2, cy = H * .71 + Math.sin(G.t * 2.1) * 5 - G.pitch * 46;
+  ctx.save(); ctx.translate(cx, cy); ctx.rotate(G.bank * .55);
+  const s = .94;
+  ctx.scale(s, s);
+  // wake spray when low
+  if (G.alt < 90) {
+    ctx.fillStyle = 'rgba(235,250,248,.5)';
+    for (let i = 0; i < 14; i++) {
+      const a = (i / 14 - .5) * 1.6, r = 120 + (i * 37 + G.t * 260) % 130;
+      ctx.beginPath(); ctx.ellipse(Math.sin(a) * r, 96 + Math.cos(a) * r * .24, 16, 5, a, 0, 7); ctx.fill();
+    }
+  }
+  // floats
+  for (const fx of [-92, 92]) {
+    ctx.fillStyle = '#e8f1f2';
+    ctx.beginPath(); ctx.ellipse(fx, 88, 17, 46, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = '#ff7a1a'; ctx.beginPath(); ctx.ellipse(fx, 62, 17, 20, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#9fb6ba'; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.moveTo(fx, 52); ctx.lineTo(fx * .45, 6); ctx.stroke();
+  }
+  // main wing (high wing, orange tips)
+  const wing = ctx.createLinearGradient(-330, 0, 330, 0);
+  wing.addColorStop(0, '#ff7a1a'); wing.addColorStop(.16, '#f4f8f8'); wing.addColorStop(.5, '#ffffff');
+  wing.addColorStop(.84, '#f4f8f8'); wing.addColorStop(1, '#ff7a1a');
+  ctx.fillStyle = wing;
+  ctx.beginPath();
+  ctx.moveTo(-338, -34); ctx.quadraticCurveTo(0, -66, 338, -34);
+  ctx.lineTo(322, -6); ctx.quadraticCurveTo(0, -34, -322, -6); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(30,60,70,.35)'; ctx.lineWidth = 2; ctx.stroke();
+  // engine nacelles + prop blur
+  for (const ex of [-168, 168]) {
+    ctx.fillStyle = '#dcebee'; ctx.beginPath(); ctx.ellipse(ex, -18, 30, 20, 0, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(40,60,68,.28)'; ctx.beginPath(); ctx.ellipse(ex, -18, 13, 52, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,.5)'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.ellipse(ex, -18, 13, 52, 0, 0, 7); ctx.stroke();
+  }
+  // fuselage (rear-quarter, boat hull)
+  const fus = ctx.createLinearGradient(0, -70, 0, 96);
+  fus.addColorStop(0, '#ffffff'); fus.addColorStop(.55, '#eef5f5'); fus.addColorStop(1, '#c3d6d8');
+  ctx.fillStyle = fus;
+  ctx.beginPath();
+  ctx.moveTo(0, -78);
+  ctx.bezierCurveTo(58, -72, 76, -20, 70, 30);
+  ctx.bezierCurveTo(64, 78, 34, 102, 0, 104);
+  ctx.bezierCurveTo(-34, 102, -64, 78, -70, 30);
+  ctx.bezierCurveTo(-76, -20, -58, -72, 0, -78);
+  ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = 'rgba(30,60,70,.3)'; ctx.lineWidth = 2; ctx.stroke();
+  // rescue stripe + cross
+  ctx.fillStyle = '#ff7a1a'; ctx.fillRect(-70, 34, 140, 15);
+  ctx.fillStyle = '#ff7a1a';
+  ctx.fillRect(-8, -2, 16, 30); ctx.fillRect(-15, 5, 30, 16);
+  // cockpit glass with lit instruments hint
+  const glass = ctx.createLinearGradient(0, -72, 0, -18);
+  glass.addColorStop(0, '#bfe9f2'); glass.addColorStop(1, '#2e6b7d');
+  ctx.fillStyle = glass;
+  ctx.beginPath(); ctx.ellipse(0, -52, 34, 17, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.75)';
+  ctx.beginPath(); ctx.ellipse(-13, -58, 13, 6, -.5, 0, 7); ctx.fill();
+  ctx.fillStyle = '#ffd23a';
+  for (let i = -2; i <= 2; i++) { ctx.beginPath(); ctx.arc(i * 13, -38, 3.2, 0, 7); ctx.fill(); }
+  // tail fin + stabiliser
+  ctx.fillStyle = '#ff7a1a';
+  ctx.beginPath(); ctx.moveTo(-9, 58); ctx.lineTo(0, -6); ctx.lineTo(9, 58); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#f4f8f8';
+  ctx.beginPath(); ctx.moveTo(-118, 66); ctx.quadraticCurveTo(0, 50, 118, 66); ctx.lineTo(106, 82); ctx.quadraticCurveTo(0, 68, -106, 82); ctx.closePath(); ctx.fill();
+  // blinking beacon
+  if ((G.t * 1.6) % 1 < .55) {
+    ctx.fillStyle = 'rgba(255,60,60,.95)'; ctx.beginPath(); ctx.arc(0, -84, 6, 0, 7); ctx.fill();
+    ctx.fillStyle = 'rgba(255,60,60,.3)'; ctx.beginPath(); ctx.arc(0, -84, 16, 0, 7); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawRain() {
+  ctx.strokeStyle = 'rgba(215,240,245,.4)'; ctx.lineWidth = 1.4; ctx.beginPath();
+  const r = mulberry(9);
+  const slant = 14 + G.wind * .5;
+  for (let i = 0; i < 170; i++) {
+    const x = (r() * (W + 200) + G.t * slant * 9) % (W + 200) - 100;
+    const y = (r() * H + G.t * 980) % H;
+    ctx.moveTo(x, y); ctx.lineTo(x - slant * .55, y + 26);
+  }
+  ctx.stroke();
+}
+
+// ---------- HUD ----------
+function panel(x, y, w, h, r) {
+  ctx.beginPath(); ctx.roundRect(x, y, w, h, r || 12);
+  ctx.fillStyle = 'rgba(7,34,42,.72)'; ctx.fill();
+  ctx.strokeStyle = 'rgba(160,220,220,.35)'; ctx.lineWidth = 1.5; ctx.stroke();
+}
+function bar(x, y, w, frac, color) {
+  ctx.fillStyle = 'rgba(255,255,255,.16)'; ctx.beginPath(); ctx.roundRect(x, y, w, 10, 5); ctx.fill();
+  ctx.fillStyle = color; ctx.beginPath(); ctx.roundRect(x, y, Math.max(6, w * Math.max(0, Math.min(1, frac))), 10, 5); ctx.fill();
+}
+function drawHUD() {
+  // title / objective
+  panel(18, 16, 430, 86);
+  ctx.textAlign = 'left';
+  ctx.font = '900 30px "Segoe UI",system-ui,sans-serif'; ctx.fillStyle = '#fff';
+  ctx.fillText('🌩 STORM COURIER', 36, 52);
+  ctx.font = '700 17px "Segoe UI",system-ui,sans-serif'; ctx.fillStyle = '#ffb03a';
+  ctx.fillText('Skyport Rescue — rescue survivors → ✚ skyport', 36, 80);
+  // timer
+  panel(W / 2 - 105, 16, 210, 86);
+  ctx.textAlign = 'center';
+  ctx.font = '800 15px "Segoe UI",system-ui,sans-serif'; ctx.fillStyle = '#9fd8dc';
+  ctx.fillText(`STORM TIMER · WAVE ${G.wave}`, W / 2, 42);
+  const t = Math.max(0, G.timeLeft);
+  ctx.font = '900 42px "Segoe UI",system-ui,sans-serif';
+  ctx.fillStyle = t < 20 ? '#ff5a4e' : '#fff';
+  ctx.fillText(`${(t / 60) | 0}:${String((t % 60) | 0).padStart(2, '0')}`, W / 2, 86);
+  // rescued / score
+  panel(W - 448, 16, 430, 86);
+  ctx.textAlign = 'right';
+  ctx.font = '900 30px "Segoe UI",system-ui,sans-serif'; ctx.fillStyle = '#fff';
+  ctx.fillText(`🛟 ${G.rescued}/${G.goal} rescued`, W - 36, 52);
+  ctx.font = '700 17px "Segoe UI",system-ui,sans-serif'; ctx.fillStyle = '#ffd23a';
+  ctx.fillText(`SCORE ${G.score}   ·   cabin ${'●'.repeat(G.aboard)}${'○'.repeat(3 - G.aboard)}`, W - 36, 80);
+  // gauges
+  panel(18, H - 158, 300, 140);
+  ctx.textAlign = 'left'; ctx.font = '800 15px "Segoe UI",system-ui,sans-serif';
+  const hdg = ((G.heading * 180 / Math.PI) % 360 + 360) % 360;
+  const rows = [
+    ['SPEED', `${Math.round(G.speed * 1.94)} kt`, G.speed / 330, G.speed < 95 ? '#ff5a4e' : '#7dd7ff'],
+    ['ALTITUDE', `${Math.round(G.alt * 3.28)} ft`, G.alt / 760, '#7dffb0'],
+    ['HEADING', `${String(Math.round(hdg)).padStart(3, '0')}°`, hdg / 360, '#ffd23a'],
+    ['HULL', `${Math.max(0, Math.round(G.hull))}%`, G.hull / 100, G.hull < 35 ? '#ff5a4e' : '#ff9a3a'],
+  ];
+  rows.forEach((r, i) => {
+    const y = H - 128 + i * 33;
+    ctx.fillStyle = '#9fd8dc'; ctx.fillText(r[0], 36, y);
+    ctx.fillStyle = '#fff'; ctx.textAlign = 'right'; ctx.fillText(r[1], 300, y); ctx.textAlign = 'left';
+    bar(36, y + 6, 264, r[2], r[3]);
+  });
+  if (G.speed < 95 && G.state === 'play') label(W / 2, H * .3, '⚠ STALL — add throttle (W)', '#ff5a4e', 26);
+  // compass arrow to target
+  const tgt = nearestTarget();
+  const want = Math.atan2(tgt.x - G.x, tgt.z - G.z);
+  let rel = want - G.heading; while (rel > Math.PI) rel -= 2 * Math.PI; while (rel < -Math.PI) rel += 2 * Math.PI;
+  const dist = Math.round(Math.hypot(tgt.x - G.x, tgt.z - G.z));
+  ctx.save(); ctx.translate(W / 2, 150); ctx.rotate(rel);
+  ctx.fillStyle = tgt.port ? '#7dffb0' : '#ff8c2e';
+  ctx.beginPath(); ctx.moveTo(0, -30); ctx.lineTo(15, 14); ctx.lineTo(0, 4); ctx.lineTo(-15, 14); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  label(W / 2, 196, tgt.port ? `✚ SKYPORT ${dist}m` : `🆘 survivor ${dist}m`, tgt.port ? '#7dffb0' : '#ffb03a', 19);
+  // minimap
+  const mx = W - 196, my = H - 196, ms = 168;
+  panel(mx - 8, my - 8, ms + 16, ms + 16);
+  ctx.fillStyle = 'rgba(23,69,78,.9)'; ctx.beginPath(); ctx.roundRect(mx, my, ms, ms, 8); ctx.fill();
+  const mp = (x, z) => [mx + (x / (WORLD * 1.15) * .5 + .5) * ms, my + (z / (WORLD * 1.15) * .5 + .5) * ms];
+  ctx.fillStyle = 'rgba(255,255,255,.14)';
+  for (const b of buildings) { const [px, py] = mp(b.x, b.z); ctx.fillRect(px - 1.5, py - 1.5, 3, 3); }
+  let [px, py] = mp(SKYPORT.x, SKYPORT.z);
+  ctx.fillStyle = '#7dffb0'; ctx.font = '900 15px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('✚', px, py + 5);
+  for (const s of survivors) if (!s.got) { const [sx, sy] = mp(s.x, s.z); ctx.fillStyle = '#ff8c2e'; ctx.beginPath(); ctx.arc(sx, sy, 3.4, 0, 7); ctx.fill(); }
+  [px, py] = mp(G.x, G.z);
+  ctx.save(); ctx.translate(px, py); ctx.rotate(G.heading);
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.moveTo(0, -8); ctx.lineTo(5, 6); ctx.lineTo(-5, 6); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  ctx.font = '700 12px "Segoe UI",sans-serif'; ctx.fillStyle = '#9fd8dc'; ctx.fillText('FLOODED CITY', mx + ms / 2, my + ms + 2 - 14);
+  // controls + message
+  panel(W / 2 - 330, H - 52, 660, 38, 10);
+  ctx.textAlign = 'center'; ctx.font = '700 16px "Segoe UI",system-ui,sans-serif'; ctx.fillStyle = '#dff4f4';
+  ctx.fillText('◀ ▶ / A D turn · ▲ ▼ climb/dive · W/S throttle · SHIFT boost · P pause · M mute', W / 2, H - 27);
+  if (G.msgT > 0) label(W / 2, H * .305, G.msg, '#ffffff', 27);
+}
+
+function overlay(title, lines, accent) {
+  ctx.fillStyle = 'rgba(5,26,33,.55)'; ctx.fillRect(0, 0, W, H);
+  panel(W / 2 - 400, 168, 800, 356, 20);
+  ctx.textAlign = 'center';
+  ctx.font = '900 54px "Segoe UI",system-ui,sans-serif'; ctx.fillStyle = accent;
+  ctx.fillText(title, W / 2, 248);
+  ctx.font = '600 21px "Segoe UI",system-ui,sans-serif'; ctx.fillStyle = '#e8f4f4';
+  lines.forEach((l, i) => ctx.fillText(l, W / 2, 300 + i * 34));
+}
+
+function draw() {
+  ctx.save();
+  if (G.shake > 0) ctx.translate((rng() - .5) * 14 * G.shake, (rng() - .5) * 10 * G.shake);
+  drawSky(); drawWater();
+  const items = [];
+  for (const b of buildings) items.push({ d: Math.hypot(b.x - G.x, b.z - G.z), f: () => drawBuilding(b) });
+  for (const b of boats) items.push({ d: Math.hypot(b.x - G.x, b.z - G.z), f: () => drawBoat(b) });
+  items.push({ d: Math.hypot(SKYPORT.x - G.x, SKYPORT.z - G.z), f: drawSkyport });
+  for (const s of survivors) if (!s.got) items.push({ d: Math.hypot(s.x - G.x, s.z - G.z), f: () => drawSurvivor(s) });
+  items.sort((a, b) => b.d - a.d).forEach(i => i.f());
+  drawPlane(); drawRain();
+  ctx.restore();
+  drawHUD();
+  if (G.state === 'title') overlay('🌩 STORM COURIER', [
+    'Skyport Rescue — a flooded city, one seaplane, rising water.',
+    'Swoop low through the orange 🆘 beacons to pick up survivors (cabin: 3),',
+    'then deliver them to the green ✚ skyport pad before the storm timer ends.',
+    '◀ ▶ turn · ▲ ▼ climb/dive · W/S throttle · SHIFT boost',
+    '▶  Press ENTER or click to fly the rescue  ◀',
+  ], '#ffb03a');
+  else if (G.state === 'pause') overlay('⏸ PAUSED', ['Press P to keep flying.'], '#fff');
+  else if (G.state === 'win') overlay('🏆 CITY SAVED!', [
+    `Wave ${G.wave} complete — ${G.rescued} survivors delivered to the skyport.`,
+    `Score ${G.score} · hull ${Math.round(G.hull)}% · time to spare ${Math.round(G.timeLeft)}s`,
+    '▶  Press ENTER for the next, stormier wave  ◀',
+  ], '#7dffb0');
+  else if (G.state === 'lose') overlay('🌊 RESCUE LOST', [
+    G.why || 'The storm won this time.',
+    `${G.rescued}/${G.goal} rescued · score ${G.score}`,
+    '▶  Press ENTER to fly again  ◀',
+  ], '#ff8c6b');
+}
+
+// screenshot presets: deterministic, populated gameplay frames
+if (SHOT) {
+  reset(1);
+  if (SHOT === 'start') { G.state = 'title'; G.x = -1050; G.z = -1050; G.alt = 330; G.heading = Math.PI / 4; G.t = 2.4; }
+  if (SHOT === 'play') {
+    G.x = -880; G.z = -640; G.alt = 325; G.heading = Math.atan2(880, 640); G.speed = 185; G.t = 14.2;
+    survivors.forEach((sv, i) => { if (i > 0) sv.got = true; });
+    G.rescued = 2; G.aboard = 2; G.score = 1250; G.timeLeft = 104; G.hull = 86;
+    survivors[0].x = G.x + Math.sin(G.heading) * 560 + Math.cos(G.heading) * 260; survivors[0].z = G.z + Math.cos(G.heading) * 560 - Math.sin(G.heading) * 260; survivors[0].alt = 235;
+    say('🛟 Survivor aboard (2/3)');
+  }
+  if (SHOT === 'storm') {
+    G.x = 480; G.z = -880; G.alt = 210; G.heading = Math.PI * .92; G.speed = 235; G.t = 31.7;
+    G.rescued = 4; G.aboard = 3; G.score = 2900; G.timeLeft = 58; G.hull = 64; G.bank = .55; G.flash = .45; G.storm = .8;
+    say('🛟 Cabin full (3/3) — deliver to the SKYPORT!');
+  }
+  if (SHOT === 'end') {
+    G.x = -430; G.z = -430; G.alt = 300; G.heading = Math.PI / 4; G.t = 48.9;
+    G.state = 'win'; G.rescued = 6; G.score = 5120; G.timeLeft = 37; G.hull = 78;
+  }
+  draw();
+} else {
+  let last = performance.now();
+  const frame = now => {
+    const dt = Math.min(.05, (now - last) / 1000); last = now;
+    step(dt); draw();
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+window.__storm = { G, reset, step, survivors: () => survivors, SKYPORT };
+</script>
+</body>
+</html>
